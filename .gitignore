@@ -1,0 +1,31 @@
+# scripts/setup.sh clones karpathy/llama2.c here and downloads stories15M.bin.
+# Neither belongs in our repo — they're upstream artifacts fetched on demand.
+llama2.c/
+
+# Optuna cached binaries — rebuild from scratch in CI / fresh clone
+bin_cache/
+bin_cache2/
+
+# Optuna SQLite studies — large, regenerable from trials.jsonl
+*.db
+
+# PGO intermediate
+pgo_profile/
+*.profraw
+*.profdata
+*.gcda
+*.gcno
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Reproducer outputs (in case anyone builds outside llama2.c/)
+run_icx*
+run_gcc*
+run_clang*
+
+# OS
+.DS_Store
+Thumbs.db
