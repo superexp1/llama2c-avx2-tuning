@@ -150,6 +150,42 @@ Detailed analysis with importance scores, per-knob medians, and meta-
 lessons is in [results/round3.md](results/round3.md) and the sibling
 round documents.
 
+## Cross-vendor follow-up — AMD EPYC 7B13 (Zen 3)
+
+After the Intel work landed, the same methodology was applied to an
+AMD EPYC 7B13. Some findings transferred, some inverted, and a new
+ceiling was found.
+
+| Hardware | Best stack (no code changes) | Median tok/s |
+|---|---|---:|
+| Intel i9-13900K | ICX + libomp17 + 24t pin | 1,576 |
+| **AMD EPYC 7B13** | **gcc + libalmfast + 24t pin=0-47** | **3,789** (peak 3,940) |
+
+EPYC delivers **2.41× the 13900K** on this workload. Highlights:
+
+- **The single largest performance lever is `-ffast-math`.** It activates
+  libmvec's vectorized `expf` and triples single-thread throughput from
+  ~88 → ~300 tok/s. Bigger lever than any compiler choice.
+- **ICX-portable runs on AMD with full performance.** Disable the Intel-CPU
+  runtime check (`-mavx2 -mfma` instead of `-xCORE-AVX2`) and Intel's
+  compiler emits the fastest binary on Zen 3 too — but only when paired
+  with a non-libgomp OpenMP runtime.
+- **AOCC's `libalmfast.so`** exports `expf` as a weak symbol that resolves
+  to AMD's fast scalar. Linking it before libm in a gcc build adds +30%
+  at 24 threads — beats ICX+libomp17 (3,789 vs 3,229).
+- **`THP=always` regresses by 15%** on small (<100 MB) working sets.
+- **`chrt -f 99` interacts badly with libomp17** but is neutral on libgomp —
+  SCHED_FIFO + a busy-spinning OMP thread stalls the team. Runtime-dependent.
+- **`/tmp` overrides die at reboot.** Put your `LD_LIBRARY_PATH` symlinks on
+  persistent FS, not `/tmp/`.
+- **Session drift is real.** Same exact binary measured 15% slower after
+  8 hours of activity. Only reboot recovered it — `drop_caches` and
+  `compact_memory` didn't.
+
+Full numbers, four-way OpenMP-runtime shootout, math-library impact,
+system-tuning matrix, and per-arch normalized comparison are in
+[`results/megabox-epyc7b13.md`](results/megabox-epyc7b13.md).
+
 ## Document map
 
 | File | Contents |
@@ -160,6 +196,7 @@ round documents.
 | [`results/round1.md`](results/round1.md) | Round 1 — 60 trials × 3 runs, 13 knobs |
 | [`results/round2.md`](results/round2.md) | Round 2 — 100 × 5, 26 knobs (added `OMP_NUM_THREADS`, `KMP_LIBRARY`, …) |
 | [`results/round3.md`](results/round3.md) | Round 3 — 40 × 10 validated, on PGO binary. **Final result lives here.** |
+| [`results/megabox-epyc7b13.md`](results/megabox-epyc7b13.md) | **AMD EPYC 7B13 cross-vendor**: 4-way OpenMP runtime shootout, math library effects, gcc+libalmfast = 3,789 tok/s (2.41× the 13900K peak) |
 | [`scripts/setup.sh`](scripts/setup.sh) | Clone llama2.c + download stories15M.bin |
 | [`scripts/build_pgo.sh`](scripts/build_pgo.sh) | 3-step PGO build → `run_icx_pgo` |
 | [`scripts/bench.sh`](scripts/bench.sh) | 10-run validated benchmark |
