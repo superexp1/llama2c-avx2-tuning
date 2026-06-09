@@ -243,20 +243,150 @@ taskset -c 0-47 ./run_gcc_omp ...
 See [round3.md](round3.md). ICX + AOCC libomp17 + 24t @ KMP_AFFINITY,
 median 1,576.
 
-## Things not tested (likely productive future work)
+## Cross-model scaling: stories15M → TinyLlama 1.1B → TinyLlama 1.1B Q8
 
-1. **`runq.c`** (int8 quantized) — would need a quantized stories15M model
-   file (not in the karpathy repo). Likely +50-100% on this CPU.
+After tuning stories15M to its 3,789 tok/s ceiling, the same hardware and
+same compilers were tested against a TinyLlama 1.1B model (~70× larger
+parameter count). The conclusions don't transfer.
+
+### Model conversion
+
+The bundled `export.py` had two GQA-related bugs that prevented loading
+TinyLlama from HuggingFace:
+
+1. `config.n_kv_heads = hf_model.config.num_attention_heads` — incorrectly
+   copied the *query* head count (32) into the *KV* head field (should be
+   4 for TinyLlama).
+2. `permute_reverse()` on the K weight assumed Q's head count.
+
+Both are one-line fixes documented at the top of this section. With them,
+`python export.py tinyllama-1.1b.bin --version 0 --hf TinyLlama/TinyLlama-1.1B-Chat-v1.0`
+produces a 4.1 GB fp32 .bin that `run.c` reads cleanly. For Q8:
+`--version 2` quantizes via Karpathy's Q8_0 implementation (1.1 GB output,
+max quantization error ~0.012).
+
+### Three-workload throughput summary
+
+| Workload | Best peak | Best stack | Threads |
+|---|---:|---|---:|
+| stories15M (15M params, fp32) | **3,789 tok/s** | gcc + libalmfast | 24 |
+| TinyLlama 1.1B (fp32) | **19.86 tok/s** | (any compiler) + AOCC libomp17 | 48 |
+| TinyLlama 1.1B Q8 (int8) | **81.61 tok/s** | gcc + libalmfast | 24 |
+
+Q8 is **3.82× faster than fp32** on the same hardware. The 4× weight-size
+reduction translates almost directly to throughput because both versions
+hit the same ~85 GB/s DRAM ceiling — Q8 just gets more tokens per byte
+fetched.
+
+### Compiler sensitivity collapses as memory pressure rises
+
+| Workload | Compiler best-vs-worst spread | What dominates |
+|---|---:|---|
+| stories15M fp32 | **+56%** (gcc+libalmfast 3,789 vs AOCC 2,432) | Codegen + math library |
+| TinyLlama Q8 | **+8%** (gcc+libalmfast 81.6 vs clang22 75.0) | Codegen + memory (mixed) |
+| TinyLlama 1.1B fp32 | **+2%** (ICX 19.86 vs gcc 19.50) | Pure DRAM bandwidth |
+
+For TinyLlama fp32, the matmul FMA throughput at 48 active cores is roughly
+300 GFLOP/s, but each FMA needs an operand from DRAM. Cores spend most
+cycles waiting on memory, not executing FMA. The compiler is invisible
+because the byte-arrival time dominates the instruction-emission time.
+
+### Why thread-count optima differ
+
+| Workload | Peak threads | Why |
+|---|---:|---|
+| stories15M | 24 (on 32-core pin) | Matmul work per region too small to amortize OMP barrier past 24 threads |
+| TinyLlama fp32 | 48 (on 64-core pin) | Per-thread work scales with model size; barrier cost vanishes; memory-latency hiding needs more cores |
+| TinyLlama Q8 | 24 (on 64-core pin) | Compute and memory balance; idle headroom lets active cores boost higher; Optuna found this counterintuitively |
+
+The 24-thread Q8 winner was discovered by Optuna and confirmed by 5 consecutive
+tight samples `[81.82, 81.40, 81.61, 81.61, 81.40]`. The hand-tuned 48-thread
+config (which won for fp32 TinyLlama) reached only 75.4 tok/s on Q8 — 8% worse.
+
+### Runtime tuning effect collapses with memory pressure too
+
+| Tuning lever | stories15M | TinyLlama Q8 | TinyLlama fp32 |
+|---|---|---|---|
+| mimalloc vs glibc malloc | +9% | **regressed** (53 vs 76) | 0% |
+| `chrt -f 99` with libomp | -19% (hurts) | 0% | 0% |
+| `OMP_PROC_BIND=false` + explicit taskset | wins by 84% importance | **`spread` wins instead** | 0% |
+| `OMP_SCHEDULE=static` | wins | `dynamic,32` / `auto` win | 0% |
+| `KMP_BLOCKTIME` (libiomp5) | 75% importance | low | 0% |
+| Hand-tune transfer rate | n/a | -10% (wrong config) | n/a |
+
+The "best stack on EPYC" we documented for stories15M (28t + mimalloc +
+proc_bind=false + dynamic,8 + libalmfast) is **actively worse than the Q8
+winner**. Every workload's "best config" is genuinely different — there
+is no transferable "EPYC tuning recipe."
+
+### Optuna findings on Q8 (80 trials × 5 runs)
+
+```
+binary:           gcc + libalmfast
+threads:          24
+pin:              0-63 (taskset, full 64-core range, 24 threads inside)
+OMP_PROC_BIND:    spread
+OMP_PLACES:       threads
+OMP_SCHEDULE:     auto
+GOMP_SPINCOUNT:   300000
+allocator:        NONE (no LD_PRELOAD)
+chrt:             off
+```
+
+Importance: `pin` 87.5%, `binary` 4.1%, `proc_bind` 2.6%, `threads` 2.5%,
+everything else <1%. The pin lever alone explains nearly all the variance.
+
+### TinyLlama 1.1B fp32 thread sweep (illustrates the phase change)
+
+| Threads | Median tok/s |
+|---:|---:|
+| 1 | 6.65 |
+| 8 (1 CCD) | 10.12 |
+| 16 (2 CCDs) | 16.44 |
+| 24 | 18.51 |
+| 32 | 19.02 |
+| **48** | **19.77** ← peak |
+| 64 | 19.55 (0.7% below peak) |
+| 96 | 19.29 |
+| 128 (full SMT) | 17.41 |
+
+Plateaus 32 → 96 within 4%. The catastrophic 64+ thread collapse seen on
+stories15M never appears here — at 1.1B parameters, per-thread work is
+large enough (~64 MB of FMA per token) to dwarf the OMP barrier cost.
+
+### Lessons that transfer across all three workloads
+
+- **gcc 11.4 + libalmfast is the best codegen on AMD** for compute-shaped
+  workloads (wins stories15M and Q8; ties on fp32 TinyLlama).
+- **ICX-portable is competitive on Zen 3** when paired with AOCC libomp 17,
+  but only when memory isn't the bottleneck.
+- **Thread pinning matters more than thread count, every time.** The pin
+  knob was the dominant importance source on all three workloads.
+- **AOCC's compiler underperforms its own libomp's potential.** AOCC's
+  libomp 17 paired with ICX or gcc binaries lands at the top; AOCC's own
+  binary doesn't.
+
+### Lessons that do NOT transfer
+
+- "OMP_PROC_BIND=false" (stories15M winner) ≠ "spread" (Q8 winner)
+- "mimalloc gives +9%" (stories15M) → -30% on Q8 → 0% on fp32 1.1B
+- "24 threads is optimal" (stories15M) → 48 on fp32 1.1B → 24 again on Q8
+- "static schedule for uniform matmul" → `dynamic,32` / `auto` on Q8
+- The Intel-13900K finding "KMP_BLOCKTIME=10" → mostly irrelevant on EPYC for either workload
+
+## Things not tested (still productive future work)
+
+1. **NPS=4 BIOS** on EPYC — would expose 4 NUMA nodes for memory locality;
+   could push TinyLlama fp32 past the bandwidth ceiling.
 2. **libxsmm JIT'd matmul kernel** — drop-in replacement for the scalar
-   `#pragma omp parallel for` inner loop. Likely lands near AVX2 FMA ceiling.
-3. **Top-K softmax** — code change but small; current full-vocab softmax is
-   meaningful per-token serial work.
-4. **Larger model (TinyLlama 1.1B+)** — would shift bottleneck to DRAM
-   bandwidth where EPYC's 8-channel DDR4 advantage compounds.
+   `#pragma omp parallel for` inner loop. Likely lands near AVX2 FMA ceiling
+   for stories15M; won't help fp32 1.1B (bandwidth limited).
+3. **int4 quantization** — runq.c currently does Q8_0. A Q4 quant would
+   halve memory traffic again, expected ~150 tok/s on TinyLlama.
+4. **Top-K softmax** — code change but small; current full-vocab softmax is
+   meaningful per-token serial work for small models.
 5. **AVX-512 emulation via Intel SDE** — can verify how much of the gap is
    AVX-512-shaped (Zen 4 Genoa, Granite Rapids).
-6. **NPS=4 BIOS** on EPYC — would expose 4 NUMA nodes for memory locality;
-   useful for larger models, neutral here.
 
 ## Files
 
